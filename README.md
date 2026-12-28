@@ -94,3 +94,101 @@ Nếu schema thật khác, làm theo schema thật và báo tôi trong kế ho�
 - Tổng totalFile + totalFileOther bằng countDocuments({ disabled: false, size: { $gt: 0 } }). Nếu lệch, kiểm tra giá trị type khác 0 và 1
 - Báo cáo: file đã thêm/sửa, cách cấu hình, cách gọi API, thời gian chạy thực tế, việc chưa kiểm chứng
 - Không bịa số liệu; bước nào không chạy được thì ghi rõ lý do
+---------------------------------------
+Hãy thêm vào Web API C# này hệ thống tự init dữ liệu lần đầu và quét lại theo chu kỳ cho 4 store MongoDB: filemetadata_store, category_store, codename_store, client_store.
+
+RÀNG BUỘC CAO NHẤT: backend dashboard hiện có (filter theo range time) phải hoạt động y như cũ. Không sửa controller, service, query, model, response của dashboard. Nếu bắt buộc phải sửa, DỪNG và hỏi tôi.
+
+## 1. SCHEMA (là hợp đồng: đúng tên field, hoa/thường, kiểu dữ liệu, cấu trúc _id)
+### Nguồn MongoDB: filemetadata (khoảng 18.000.000 document, chỉ đọc)
+_id: string, name: string, clientID: number, size: number, type: number (0|1), createdAt: Date, updatedAt: Date, disabled: bool
+
+### Đích: filemetadata_store
+<<dán interface>>
+- Mỗi document đại diện cho: <<một client | một client theo ngày | một client theo tháng>>
+- Mốc thời gian lấy từ: <<createdAt | updatedAt>>, múi giờ: Asia/Ho_Chi_Minh
+
+### Đích: category_store
+<<dán interface>>
+- Bảng SQL nguồn: <<tên bảng>>
+
+### Đích: codename_store
+<<dán interface>>
+- Bảng SQL nguồn: <<tên bảng>>
+
+### Đích: client_store (có ClientID, CategoryID, CodeNameID)
+<<dán interface>>
+- Bảng SQL nguồn: <<tên bảng>>
+
+## 2. KHẢO SÁT TRƯỚC, CHƯA SỬA CODE
+- Dashboard đang đọc collection nào, field nào, filter range time trên field nào
+- Schema ở mục 1 có khớp với code dashboard và dữ liệu thật không
+- Có code nào khác đang ghi vào 4 store không ($inc, job, event...)
+- Cách đăng ký MongoDB, SQL Server, background job, phân quyền, test
+- Index đang có trên 4 store và filemetadata
+- Kế hoạch: file thêm mới, file phải sửa, bảng mapping nguồn → đích của từng field, rủi ro
+DỪNG chờ tôi duyệt. Phải hỏi tôi nếu: schema không khớp, có field không tính được từ nguồn, store không có mốc thời gian mà dashboard cần filter theo thời gian, hoặc có code khác đang ghi vào store.
+
+## 3. INIT filemetadata_store
+- MỘT aggregation chạy trong MongoDB: $match { disabled: false, size: { $gt: 0 } } → $group → $project đúng schema đích → $out
+- Khóa $group theo đúng đơn vị ở mục 1. Nếu theo ngày/tháng, dùng $dateTrunc với timezone Asia/Ho_Chi_Minh
+- Tổng size gồm cả type 0 và 1; đếm riêng type = 1 và type = 0; các tổng dùng kiểu long
+- allowDiskUse = true, maxTimeMS theo cấu hình
+- KHÔNG load document về C#, KHÔNG lặp query theo client
+- Không có document khớp $match: báo lỗi, giữ nguyên store
+
+## 4. ĐỒNG BỘ category_store, codename_store, client_store
+- Đọc SQL Server bằng cách project đang dùng, chỉ đọc, lọc disabled = 0, chỉ lấy cột có trong schema
+- Đọc xong cả 3 bảng rồi mới ghi. Bảng nào lỗi hoặc trả 0 dòng: giữ nguyên cả 3 store
+- Ghi bằng bulkWrite upsert theo khóa của schema; thành công mới xóa dòng không còn trong kết quả SQL
+- Log Warning số client có CategoryID/CodeNameID không tồn tại trong store tương ứng
+
+## 5. CẤU HÌNH appsettings.json
+"StoreInit": {
+  "Enabled": false,
+  "TargetSuffix": "_shadow",
+  "CheckEverySeconds": 60,
+  "FileMetadata": { "IntervalMinutes": 360, "MaxRunMinutes": 30, "RetryDelayMinutes": 10 },
+  "Reference": { "IntervalMinutes": 60, "MaxRunMinutes": 5, "RetryDelayMinutes": 5 }
+}
+- Enabled = false: hệ thống chạy y như trước khi thêm tính năng
+- TargetSuffix = "_shadow": ghi vào filemetadata_store_shadow, ... để so sánh; "" là ghi vào store thật
+- Validate cấu hình khi khởi động nếu Enabled = true
+
+## 6. LỊCH CHẠY, KHÓA, LỊCH SỬ
+- Hai job độc lập: FileMetadata (mục 3) và Reference (mục 4). Job này lỗi không ảnh hưởng job kia
+- Dùng scheduler sẵn có; nếu không có thì dùng BackgroundService. Lỗi của job không được làm sập Web API
+- Chưa từng chạy thành công → init lần đầu. Đã qua IntervalMinutes kể từ lúc BẮT ĐẦU lần thành công gần nhất → chạy lại. Lỗi → chờ RetryDelayMinutes
+- Lịch sử lưu trong MongoDB theo job + collection đích, restart app không làm chạy thừa: trạng thái, startedAt, elapsedMs, số document, lỗi
+- Mỗi job một khóa atomic trong MongoDB, có ownerId, hết hạn sau MaxRunMinutes + 5 phút. Lấy được khóa phải kiểm tra lại điều kiện đến hạn
+- Store thật đã có dữ liệu mà chưa có lịch sử: KHÔNG ghi đè, chờ admin gọi init với overwrite=true
+
+## 7. API QUẢN TRỊ (route mới, chỉ admin)
+- POST /api/store-init/{filemetadata|reference}?overwrite=false → 202, hoặc 409 nếu đang chạy hoặc cần overwrite
+- GET /api/store-init/status → lần chạy gần nhất và lần kế tiếp của từng job
+
+## 8. TÍCH HỢP
+- Code mới nằm trong thư mục riêng, đăng ký bằng AddStoreInit(configuration); chỉ thêm tối thiểu vào Program.cs/Startup.cs và appsettings.json
+- Dùng lại kết nối MongoDB và SQL Server sẵn có, theo style của project
+- Không refactor, không nâng cấp package, không đổi serializer/convention toàn cục của MongoDB
+
+## 9. TEST
+- Toàn bộ test cũ pass, không sửa test cũ
+- Tính đúng số liệu; bỏ qua disabled và size = 0; đúng ở ranh giới ngày/tháng theo giờ Việt Nam; tổng vượt int32
+- Lần đầu, chưa đến hạn, đến hạn, restart, hai instance cùng lúc, lỗi giữa chừng
+- Document sinh ra đọc được bằng chính model của dashboard
+- Response dashboard trước và sau khi thêm tính năng giống hệt nhau khi Enabled = false
+
+## 10. ĐỐI CHIẾU TRƯỚC KHI GHI THẬT
+1. Chạy trên local với "_shadow"
+2. Tổng số file trong shadow bằng countDocuments của nguồn với cùng điều kiện lọc
+3. Nếu store thật đã có dữ liệu: so sánh với shadow, báo cáo số dòng khớp, lệch, thiếu, thừa, kèm 10 ví dụ lệch
+4. Chạy query range time của dashboard trên shadow với ít nhất 3 khoảng thời gian, so với kết quả tính trực tiếp từ filemetadata
+DỪNG và báo cáo. Tôi sẽ tự quyết định khi nào đổi TargetSuffix thành "".
+
+## 11. AN TOÀN
+- Chỉ chạy trên local, không kết nối staging/production
+- Không sửa, xóa dữ liệu trong filemetadata và SQL Server
+- Không tự tạo index hoặc migration, chỉ đề xuất kèm lý do
+- Không ghi connection string, mật khẩu vào code, log, báo cáo
+- Không bịa số liệu; việc chưa kiểm chứng phải ghi rõ
